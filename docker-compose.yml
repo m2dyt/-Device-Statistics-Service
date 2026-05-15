@@ -1,0 +1,108 @@
+version: "3.9"
+
+services:
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    container_name: gas_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gas_user
+      POSTGRES_PASSWORD: gas_pass
+      POSTGRES_DB: gas_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gas_user -d gas_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: gas_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── FastAPI ─────────────────────────────────────────────────────────────────
+  api:
+    build: .
+    container_name: gas_api
+    restart: unless-stopped
+    command: >
+      uvicorn app.main:app
+      --host 0.0.0.0
+      --port 8000
+      --workers 4
+      --loop uvloop
+      --http httptools
+    environment:
+      DATABASE_URL: postgresql+asyncpg://gas_user:gas_pass@db:5432/gas_db
+      DATABASE_URL_SYNC: postgresql://gas_user:gas_pass@db:5432/gas_db
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      DEBUG: "false"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+
+  # ── Celery Worker ───────────────────────────────────────────────────────────
+  celery_worker:
+    build: .
+    container_name: gas_celery_worker
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app worker
+      --loglevel=info
+      --concurrency=4
+      -Q celery
+    environment:
+      DATABASE_URL: postgresql+asyncpg://gas_user:gas_pass@db:5432/gas_db
+      DATABASE_URL_SYNC: postgresql://gas_user:gas_pass@db:5432/gas_db
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+
+  # ── Flower (Celery Dashboard) ───────────────────────────────────────────────
+  flower:
+    build: .
+    container_name: gas_flower
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app flower
+      --port=5555
+      --broker=redis://redis:6379/0
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+      - celery_worker
+
+volumes:
+  postgres_data:
